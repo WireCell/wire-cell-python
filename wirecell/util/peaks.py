@@ -10,6 +10,12 @@ import dataclasses
 from typing import List, Tuple
 from math import sqrt, pi
 
+## Uncomment to explicitly handle
+# import warnings
+# warnings.filterwarnings('error', category=RuntimeWarning)
+# warnings.filterwarnings('error', category=OptimizeWarning)
+
+
 try:
     from numpy.typing import ArrayLike
 except ImportError:
@@ -95,38 +101,59 @@ class BaselineNoise:
     The bin content and edges of the histgram that was fit
     '''
 
-def baseline_noise(array, bins=200, vrange=100):
-    '''Return a BaselineNoise derived from array a.
+def baseline_noise(array, bins=200, vrange=3):
+    '''
+    Return a BaselineNoise derived from array a.
 
     This attempts to fit a Gaussian model to a histogram of array values
-    spanning given number of bins of value range given by vrange.  The vrange
-    defines an extent about the MEDIAN VALUE.  If it is a tuple it gives this
-    extent explicitly or if scalar the extent is symmetric, ie median+/-vrange.
+    spanning given number of bins of value range given by vrange.
+
+    The vrange defines an extent about the MEDIAN VALUE that provides the domain
+    of the fit.  It's type is interpreted:
+
+    - tuple provides an explicit (min,max) value range
+    - floating point provides a relative median +/- vrange
+    - integer gives number of standard deviations on either side of the median to make the symmetric vrange
 
     This will raise exceptions:
 
     - ZeroDivisionError when the signal in the vrange is zero.
 
     - RuntimeError when the fit fails.
-
     '''
     from scipy.optimize import curve_fit
 
     nsig = len(array)
     lo, med, hi = numpy.quantile(array, [0.5-0.34,0.5,0.5+0.34])
 
-    if not isinstance(vrange, tuple):
-        vrange=(med-vrange, med+vrange)
+    if isinstance(vrange, int):
+        vrange = float(vrange*numpy.std(array))
+    if isinstance(vrange, float):
+        # A scalar vrange is a symmetric extent about the median.  Express it as
+        # median-relative offsets; the median is added below (once).  Doing the
+        # +med here as well would center the window on 2*median, which is only
+        # harmless when the median is ~0.
+        vrange=(-vrange, vrange)
     vrange=(med+vrange[0], med+vrange[1])
 
     hist = numpy.histogram(array, bins=bins, range=vrange)
     counts, edges = hist
 
     C = numpy.sum(counts)
+    if C == 0:
+        raise ValueError(f'zero histogram with {lo=} {med=} {hi=} {vrange=} from: {array=}')
     avg = numpy.average(edges[:-1], weights=counts)
     rms = sqrt(numpy.average((edges[:-1]-avg)**2, weights=counts))
 
     p0 = (A,mu,sig) = (C,avg,rms)
+
+    if rms == 0:
+        print(f'baseline_noise: pathology: {C} counts from {numpy.sum(array)} total.\n  Histogram: {counts}\nBins: {bins}\nValue range: {vrange}\nSamples: {array}')
+        return BaselineNoise(A=A, mu=mu, sigma=sig,
+                             N=nsig,
+                             C=C, avg=avg, rms=rms,
+                             med=med, lo=lo, hi=hi,
+                             cov=None, hist=hist)
 
     try:
         (A,mu,sig),cov = curve_fit(gauss, edges[:-1], counts, p0=p0)
@@ -374,7 +401,7 @@ class SelectActivity:
         act = self.activity
         return ma.array(act, mask = act <= self.plats.threshold)
 
-def select_activity(frame, ch, nsigma=3.0):
+def select_activity(frame, ch, nsigma=3.0, required=True):
     '''Select activity from a "frame" array spanning many channels.
 
     Given a full frame array, select channel rows given by ch, apply a threshold
@@ -382,15 +409,24 @@ def select_activity(frame, ch, nsigma=3.0):
 
     Return the selected frame that has below-threshold pixels masked.
 
+    If no activity is found above threshold and required is True (default) a
+    ValueError is raised.  If required is False, a SelectActivity is still
+    returned but with an empty .plats and a .bbox of None.  This is useful when
+    the caller only needs the baseline-subtracted .activity (e.g. to sample it
+    within a bounding box defined elsewhere) and can tolerate a selection that
+    happens to have no activity of its own.
+
     '''
     plane = frame[ch, :]    # select channels
     bln = baseline_noise(plane)
     thresh = bln.med + nsigma*bln.sigma
     plats = plateaus(plane, thresh)
     if plats.number <= 0:
-        raise ValueError(f'no activity in frame {frame.shape=} from {ch=}')
-    assert plats.number > 0
-    bbox = union_bbox(*plats.bboxes)
+        if required:
+            raise ValueError(f'no activity in frame {frame.shape=} from {ch=}')
+        bbox = None
+    else:
+        bbox = union_bbox(*plats.bboxes)
     return SelectActivity(
         selection = plane,
         channels = ch,

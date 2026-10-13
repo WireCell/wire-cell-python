@@ -71,19 +71,24 @@ def load_frame(fname, tag="*", ident=0, trange=None, tshift=None):
         t0 += tshift
     c = fp["channels_"+suffix]
 
-    # assure channels are ordered
+    # Assure channels are ordered.  This is a sanity check but not truly a
+    # generic one.  Some future detector may come along and decide to number
+    # channel IDs in some way other than the monotonically increasing order of
+    # contemporary detectors.  Such future detector will likely break
+    # assumptions buried in a lot of code so might as well make that explicit
+    # here.
     c2 = numpy.array(c)
     numpy.sort(c2)
-    assert numpy.all(c == c2)
+    if not numpy.all(c == c2):
+        raise ValueError("frame does not have ordered channel IDs which violates implicit convention")
 
     cmin = numpy.min(c)
     cmax = numpy.max(c)
     nch = cmax-cmin+1
     ff = numpy.zeros((nch, f.shape[1]), dtype=f.dtype)
     for irow, ch in enumerate(c):
-        ff[cmin-ch] = f[irow]
-    origin = "lower"            # lower flips putting [0,0] at bottom
-    ff = numpy.flip(ff, axis=0)
+        ff[ch-cmin] = f[irow]
+    origin = "lower"            # row 0 = cmin at bottom of plot
     array_t0 = t0 + tbin*tick
     array_tf = array_t0 + ff.shape[1]*tick
 
@@ -108,14 +113,88 @@ def load_frame(fname, tag="*", ident=0, trange=None, tshift=None):
 
     return Frame(fname, ff, array_extent, origin, tick)
 
-def plot_frame(gs, fr, channel_ranges=None, which="splat", tit=""):
+
+def align_channel_ranges(fr1, fr2):
+    '''Return copies of fr1 and fr2 padded to cover the union of their channel
+    ranges.  After alignment both frames have identical channel extent and the
+    same number of rows, so that row i in fr1 corresponds to the same channel
+    as row i in fr2.
+
+    With origin="lower", row 0 holds the lowest channel (cmin) and row nch-1
+    holds the highest channel (cmax).  Extending below the current cmin
+    prepends zero rows; extending above the current cmax appends zero rows.
+    '''
+    _, _, c0_1, cf_1 = fr1.extent
+    _, _, c0_2, cf_2 = fr2.extent
+
+    c0 = min(c0_1, c0_2)   # new common cmin
+    cf = max(cf_1, cf_2)   # new common cmax+1
+
+    def _pad(fr, c0, cf):
+        t0, tf, c0_fr, cf_fr = fr.extent
+        pre  = c0_fr - c0    # rows to prepend (channels below c0_fr)
+        post = cf - cf_fr    # rows to append  (channels above cf_fr-1)
+        arr = fr.frame
+        if pre > 0:
+            arr = numpy.vstack([numpy.zeros((pre,  arr.shape[1]), dtype=arr.dtype), arr])
+        if post > 0:
+            arr = numpy.vstack([arr, numpy.zeros((post, arr.shape[1]), dtype=arr.dtype)])
+        return Frame(fr.filename, arr, (t0, tf, c0, cf), fr.origin, fr.tick)
+
+    if c0 == c0_1 and cf == cf_1 and c0 == c0_2 and cf == cf_2:
+        return fr1, fr2
+    return _pad(fr1, c0, cf), _pad(fr2, c0, cf)
+
+
+def active_time_window(arrays, extent, tick, qlo=5e-3, qhi=0.995, pad_frac=0.1):
+    '''Return (t0,tf) in system-of-units bounding the ticks holding the bulk of
+    the activity of the given frame arrays.
+
+    - arrays :: iterable of 2D (channel, tick) arrays sharing the given extent.
+    - extent :: (t0, tf, cmin, cmax+1) as on a Frame.
+    - tick :: sample period in system of units.
+    - qlo, qhi :: the window brackets this quantile range of the cumulative
+      |value| profile.  A cumulative (energy) window is used rather than a simple
+      per-tick threshold so scattered low-level ringing far from the signal does
+      not widen the window back out to the whole readout.
+    - pad_frac :: pad the found window by this fraction of its width on each side.
+
+    Falls back to the full extent if no activity is found.
+    '''
+    t0, tf, _, _ = extent
+    prof = None
+    for arr in arrays:
+        col = numpy.abs(arr).sum(axis=0)
+        prof = col if prof is None else prof + col
+    if prof is None or prof.size == 0:
+        return (t0, tf)
+    total = prof.sum()
+    if total <= 0:
+        return (t0, tf)
+    cum = numpy.cumsum(prof)
+    lo = int(numpy.searchsorted(cum, qlo*total))
+    hi = int(numpy.searchsorted(cum, qhi*total))
+    if hi <= lo:
+        hi = min(prof.size - 1, lo + 1)
+    pad = int(round(pad_frac*(hi - lo + 1)))
+    lo = max(0, lo - pad)
+    hi = min(prof.size - 1, hi + pad)
+    return (t0 + lo*tick, t0 + (hi + 1)*tick)
+
+
+def plot_frame(gs, fr, channel_ranges=None, which="splat", tit="", channel_offset=0,
+               xlim_us=None):
     '''
     Plot one Frame as 2D and 2x1D projections.
+
+    If xlim_us is given as a (t0,tf) pair in microseconds, the time axis (and thus
+    the 2D and time-projection views) are restricted to that window.
     '''
     import matplotlib.pyplot as plt
     from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
     tunits = units.us
 
+    # c0/cf are absolute channel IDs
     t0,tf,c0,cf = fr.extent
     t0_us = t0/tunits
     tf_us = tf/tunits
@@ -143,20 +222,29 @@ def plot_frame(gs, fr, channel_ranges=None, which="splat", tit=""):
     if which=="splat":
         plt.setp(tax.get_xticklabels(), visible=False)
 
+    # Diverging "seismic" map centred at zero: white=0, red=positive, blue=the
+    # rare negative signal.  Symmetric limits keep zero pinned to white.
+    vext = 500
     im = fax.imshow(fr.frame, extent=extent_us, origin=fr.origin,
-                    aspect='auto', vmax=500, cmap='hot_r')
+                    aspect='auto', vmin=-vext, vmax=vext, cmap='seismic',
+                    interpolation='none')
+
+    # Anchor per-plane labels within the visible time window so they stay on the
+    # 2D axes even when the time axis is cropped to the activity.
+    tlo_us, thi_us = xlim_us if xlim_us is not None else (t0_us, tf_us)
 
     tval = fr.frame.sum(axis=0)
     t = numpy.linspace(t0_us, tf_us, fr.frame.shape[1]+1,endpoint=True)
     tax.plot(t[:-1], tval)      # all channels
     if channel_ranges:
         for p, chans in zip("UVW",channel_ranges): # fixme: map to plane labels is only an assumption!
+            # print(f'{p}: {chans=}')
             val = fr.frame[chans,:].sum(axis=0)
-            c1 = chans.start
-            c2 = chans.stop
+            c1 = chans.start + channel_offset
+            c2 = chans.stop + channel_offset
             tax.plot(t[:-1], val, label=p)
             fax.plot([t0_us,tf_us], [c1,c1])
-            fax.text(t0_us + 0.1*(tf_us-t0_us), c1 + 0.5*(c2-c1), p)
+            fax.text(tlo_us + 0.05*(thi_us-tlo_us), c1 + 0.5*(c2-c1), p)
         fax.plot([t0_us,tf_us], [c2-1,c2-1])
         tax.legend()
     
@@ -164,22 +252,37 @@ def plot_frame(gs, fr, channel_ranges=None, which="splat", tit=""):
     c = numpy.linspace(fr.extent[2],fr.extent[3],fr.frame.shape[0]+1,endpoint=True)
     cax.plot(cval, c[:-1])
 
+    if xlim_us is not None:
+        fax.set_xlim(*xlim_us)      # tax shares x with fax
+
     return im
 
-def plot_frames(spl, sig, channel_ranges, title=""):
-    '''Plot the two Frame objects spl (splat) and sig (signal).
+def plot_frames(spl, sig, channel_ranges, title="", channel_offset=0):
+    '''
+    Plot the two Frame objects spl (splat) and sig (signal).
 
     Channel ranges gives list of pair of channel min/max to interpret as
     contiguous rows on the Frame.array.
 
+    Channel offset gives an offset from indices to IDENT numbers for labeling
+    plots.
     '''
     import matplotlib.pyplot as plt
     from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
     fig = plt.figure()
     pgs = GridSpec(1,2, figure=fig, width_ratios = [7,0.2])
     gs = GridSpecFromSubplotSpec(2, 1, pgs[0,0])
-    im1 = plot_frame(gs[0], spl, channel_ranges, which="splat")
-    im2 = plot_frame(gs[1], sig, channel_ranges, which="signal")
+
+    # Restrict the time axis to where either frame has activity so the (usually
+    # brief) signal is not lost in a mostly-empty readout window.  Both frames
+    # share the same time extent, so use a common window.
+    tw = active_time_window([spl.frame, sig.frame], spl.extent, spl.tick)
+    xlim_us = (tw[0]/units.us, tw[1]/units.us)
+
+    im1 = plot_frame(gs[0], spl, channel_ranges, which="splat",
+                     channel_offset=channel_offset, xlim_us=xlim_us)
+    im2 = plot_frame(gs[1], sig, channel_ranges, which="signal",
+                     channel_offset=channel_offset, xlim_us=xlim_us)
     fig.colorbar(im2, cax=plt.subplot(pgs[0,1]))
     if title:
         plt.suptitle(title)
@@ -231,6 +334,64 @@ def plot_plane(spl_act, sig_act, nsigma=3.0, title=""):
     plt.tight_layout()
 
 
+def plot_channels(spl, sig, ch, bbox, letter="", title="", channel_offset=0,
+                  fracs=(0.25, 0.50, 0.75), tick_pad_frac=0.25):
+    '''Plot signal and splat waveforms for a few channels sampled along a track.
+
+    One page of len(fracs) rows.  Each row is the waveform (vs time) of both the
+    splat and signal frames for a single channel taken at the given fractional
+    position along the channel span of the track activity.
+
+    - spl, sig :: the full (aligned) splat and signal Frame objects.
+    - ch :: the plane's channel slice into the frame arrays.
+    - bbox :: (channel_slice, tick_slice) of the biggest splat plateau, in
+      plane-local coordinates (as returned by select_activity()/plateaus()).
+    - letter :: plane label for titles.
+    - channel_offset :: added to a row index to form the channel ID for labels.
+    - fracs :: fractional positions along the activity channel span to sample.
+    - tick_pad_frac :: pad the plotted time window by this fraction of the
+      activity tick span on each side.
+    '''
+    import matplotlib.pyplot as plt
+
+    chan_slice, tick_slice = bbox[0], bbox[1]
+    cstart, cstop = chan_slice.start, chan_slice.stop
+    span = cstop - cstart
+
+    ncols = spl.frame.shape[1]
+    t0_us = spl.extent[0] / units.us
+    tick_us = spl.tick / units.us
+    t = t0_us + numpy.arange(ncols) * tick_us
+
+    # Time window bounding the track activity, padded.
+    tpad = int(round(tick_pad_frac * (tick_slice.stop - tick_slice.start)))
+    tlo = max(0, tick_slice.start - tpad)
+    thi = min(ncols, tick_slice.stop + tpad)
+    xlim_us = (t0_us + tlo*tick_us, t0_us + thi*tick_us)
+
+    fig, axes = plt.subplots(nrows=len(fracs), ncols=1, sharex=True)
+    if len(fracs) == 1:
+        axes = [axes]
+
+    for ax, frac in zip(axes, fracs):
+        # plane-local row -> absolute frame row
+        row_local = cstart + int(round(frac * (span - 1))) if span > 1 else cstart
+        abs_row = ch.start + row_local
+        chan_id = abs_row + channel_offset
+
+        ax.plot(t, sig.frame[abs_row, :], label='signal')
+        ax.plot(t, spl.frame[abs_row, :], label='splat')
+        ax.set_xlim(*xlim_us)
+        ax.set_ylabel('electrons')
+        ax.set_title(f'{letter}-plane chan {chan_id} ({int(round(100*frac))}% along track)')
+        ax.legend()
+
+    axes[-1].set_xlabel('time [us]')
+    if title:
+        plt.suptitle(title)
+    plt.tight_layout()
+
+
 @dataclasses.dataclass
 class Metrics:
     '''Metrics about a signal vs splat'''
@@ -261,6 +422,8 @@ def calc_metrics(spl_qch, sig_qch, nbins=50):
     nspl = len(spl_qch)
     nsig = len(sig_qch)
 
+    if nspl == 0 or nsig == 0:
+        raise ValueError(f'empty input: {nspl=} {nsig=}')
     if nspl != nsig:
         raise ValueError(f'length mismatch {nspl=} != {nsig=}')
 
@@ -268,6 +431,7 @@ def calc_metrics(spl_qch, sig_qch, nbins=50):
     eor   = numpy.logical_or (spl_qch  > 0, sig_qch  > 0)
     # both are nonzero
     both  = numpy.logical_and(spl_qch  > 0, sig_qch  > 0)
+
     # splat but no signal (under efficient)
     nosig = numpy.logical_and(spl_qch  > 0, sig_qch == 0)
     wsig  = sig_qch  > 0
@@ -277,11 +441,19 @@ def calc_metrics(spl_qch, sig_qch, nbins=50):
 
     neor = numpy.sum(eor)
     nboth = numpy.sum(both)
+
+    if nboth == 0:
+        raise ValueError(f'no channels exist where both signal {nsig=} and splat {nspl=} are non-zero')
+
     # inefficiency
     ineff = numpy.sum(nosig)/numpy.sum(wspl)
 
-    reldiff = (spl_qch[both] - sig_qch[both])/spl_qch[both]
+    reldiff = (spl_qch[both] - sig_qch[both])/(spl_qch[both]+sig_qch[both])
     vrange = 0.01*nbins/2
+    # print(f'{vrange=}')
+    # print(f'{spl_qch[both]=}')
+    # print(f'{sig_qch[both]=}')
+    # print(f'{reldiff=}')
     bln = baseline_noise(reldiff, nbins, vrange)
 
     return Metrics(neor, ineff, bln)
@@ -293,13 +465,28 @@ def plot_metrics(splat_signal_activity_pairs, nbins=50, title="", letters="UVW")
     fig, axes = plt.subplots(nrows=2, ncols=3, sharey="row")
     for pln, (spl_qch, sig_qch) in enumerate(splat_signal_activity_pairs):
 
+        spl_qtot = numpy.sum(spl_qch)
+        sig_qtot = numpy.sum(sig_qch)
+
+        for name, arr in [("splat", spl_qch), ("signal", sig_qch)]:
+            tot = numpy.sum(arr)
+            n = len(arr)
+            mean = tot/n
+            print(f'Plane: {pln} {name}: [{n}] mean={mean}\n{arr}')
+
+        if spl_qtot == 0 or sig_qtot == 0:
+            log.warn(f'Warning: skipping {pln=}: splat qtot={spl_qtot}, signal qtot={sig_qtot}')
+            continue
+
         try:
             m = calc_metrics(spl_qch, sig_qch, nbins)
-        except:
+        except Exception as err:
+            log.error(f'Metric error: {err}')
             log.error(f'error: failed to get metric for {pln=} {spl_qch.size=} {sig_qch.size=} {nbins=} {title=}')
-            log.debug(f'skipped splat:  {spl_qch=}')
-            log.debug(f'skipped signal: {sig_qch=}')
-            continue
+            log.error(f'skipped splat:  {spl_qch=}')
+            log.error(f'skipped signal: {sig_qch=}')
+            raise
+            #continue
         counts, edges = m.fit.hist
         model = gauss_func(edges[:-1], m.fit.A, m.fit.mu, m.fit.sigma)
 
@@ -324,5 +511,7 @@ def plot_metrics(splat_signal_activity_pairs, nbins=50, title="", letters="UVW")
     if title:
         plt.suptitle(title)
     else:
-        plt.suptitle('(splat - signal) / splat')
+        # The row-2 histogram fits the symmetric relative difference actually
+        # computed in calc_metrics(), not (splat-signal)/splat.
+        plt.suptitle('(splat - signal) / (splat + signal)')
     plt.tight_layout()
