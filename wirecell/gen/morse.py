@@ -193,7 +193,11 @@ def wave_peaks(wave, which_peaks=None, threshold=0.1):
     '''
 
     # Find the peaks
-    peaks = find_peaks(wave, height = threshold*numpy.max(wave))[0]
+    max_sample = numpy.max(wave)
+    height = threshold*max_sample
+    peaks = find_peaks(wave, height = height)[0]
+    if peaks is None:
+        raise ValueError(f'no peaks {wave.shape=} with {threshold=} ({max_sample=})')
 
     scalar = False
     if isinstance(which_peaks, int):
