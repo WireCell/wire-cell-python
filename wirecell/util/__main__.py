@@ -1717,17 +1717,24 @@ def framels(output, framefile):
 
 @cli.command("gdml-to-wires")
 @click.option("-d", "--detector", required=True,
-              help="Detector name (e.g. 'protodunevd_v4') or path to a JSON config file.")
+              help="Detector name (e.g. 'fdvd', 'protodunevd_v4') or path to a JSON config file.")
 @click.option("-o", "--output", default=None,
-              help="Output file (.json or .json.bz2). Default: input path with .json extension.")
+              help="Output file (.json, .json.bz2 or .json.gz). Default: input path with .json extension.")
 @click.argument("input_gdml")
 def cmd_gdml_to_wires(detector, output, input_gdml):
     '''
     Convert a GDML detector geometry file to Wire-Cell wires schema JSON.
 
-    The DETECTOR option names a built-in detector config (e.g. protodunevd_v4,
-    protodunevd_v5) or a path to a JSON config file with keys: role_patterns,
-    connectivity_mode, and nearness_tolerance.
+    The DETECTOR option names a built-in detector config or a path to a JSON
+    config file with keys: role_patterns, connectivity_mode, and
+    nearness_tolerance.  Built-in names include:
+
+      protodunevd_v4, protodunevd_v5  - ProtoDUNE vertical drift (open-book)
+      protodunehd_v8                  - ProtoDUNE horizontal drift
+      fdvd                            - DUNE FD vertical drift ("refactored"
+                                        dunevd10kt CRU geometry; reproduces the
+                                        larsoft WireReadoutCRUGeom wire/channel
+                                        numbering)
     '''
     import pathlib
     from wirecell.util.wires.gdml import load_config, convert

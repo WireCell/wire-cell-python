@@ -114,6 +114,24 @@ BUILTIN_CONFIGS: dict[str, dict] = {
         # floating-point buffer around the cluster edges (not a proximity radius).
         "nearness_tolerance": 0.1,
     },
+    "fdvd": {
+        # DUNE Far Detector Vertical Drift, "refactored" GDML naming:
+        #   a single volTPC LV placed once per CRU (Charge Readout Unit);
+        #   single volTPCPlaneU/V/Z LVs per CRU; collection wires are a single
+        #   volTPCWireZ LV placed many times; U/V wires are numbered LVs.
+        "role_patterns": {
+            "wire":     r"volTPCWire([UV]\d+|Z)",
+            "plane":    r"volTPCPlane[UVZ]",
+            "face":     r"volTPC",
+            "detector": r"volCryostat",
+        },
+        "connectivity_mode": "vdfd",
+        # Induction strips continue across the CRU-CRU boundary of a CRP with a
+        # sub-mm endpoint gap (~0.64 mm measured on v7); the next-nearest strip
+        # endpoint sits a full pitch (~7.5 mm) away, so 1.5 mm cleanly selects
+        # the continuing strip without false matches.
+        "nearness_tolerance": 1.5,
+    },
 }
 
 
@@ -850,10 +868,15 @@ def convert(gdml_path, config: dict, root_vol: str = ""):
     patterns = config["role_patterns"]
     wires = extract_wires(vol_tree, defines, solids, root_vol, patterns)
     faces = build_detector_faces(vol_tree, wires, patterns)
-    anodes = pair_faces_into_anodes(faces, config["connectivity_mode"])
 
     tolerance = float(config["nearness_tolerance"])
     mode = config["connectivity_mode"]
+
+    if mode == "vdfd":
+        # FD-VD has no open-book face pairing; handled entirely in its own path.
+        return _convert_vdfd(faces)
+
+    anodes = pair_faces_into_anodes(faces, mode)
 
     if mode == "vd":
         connectivity: dict = {}
@@ -873,6 +896,162 @@ def convert(gdml_path, config: dict, root_vol: str = ""):
         )
 
     return build_store(anodes, channel_map)
+
+
+_VDFD_SORT_TOL = 1e-4  # mm, matches geo::WireReadoutSorterCRU tolerance
+
+
+def _sign(a: float, b: float) -> int:
+    """Return -1/0/+1 for a<b / a==b / a>b (comparator helper)."""
+    return -1 if a < b else (1 if a > b else 0)
+
+
+def _vdfd_wire_order(plane) -> list:
+    """Return a plane's wires in larsoft ``geo::WireReadoutSorterCRU`` order.
+
+    Reproduces ``WireReadoutSorterCRU::compareWires`` (dunecore
+    ``Geometry/WireReadoutSorterCRU.cxx``), which assigns the per-plane wire
+    index (``wireID.Wire``) used by :class:`WireReadoutCRUGeom` to compute
+    channels.  Each wire's direction is taken in GDML orientation
+    (``Delta = head - tail``, i.e. local +Z) and its center is the midpoint;
+    both induction views sort primarily by ascending center-Z (with a Y
+    tie-break at equal Z), and collection wires (running along Y) sort by
+    ascending center-Z as well.
+
+    Args:
+        plane: A :class:`PlaneGeom` whose wires have world-frame endpoints.
+
+    Returns:
+        New list of :class:`WireGeom`, ordered; a plane with <2 wires is
+        returned as-is.
+    """
+    import functools
+
+    wires = plane.wires
+    if len(wires) <= 1:
+        return list(wires)
+
+    def _cmp(w1, w2) -> int:
+        c1 = 0.5 * (w1.tail + w1.head)
+        c2 = 0.5 * (w2.tail + w2.head)
+        delta = w1.head - w1.tail
+        dy, dz = float(delta[1]), float(delta[2])
+
+        if abs(dz) < _VDFD_SORT_TOL:          # wire ⟂ Z (runs along Y): Z ascending
+            return _sign(c1[2], c2[2])
+        if abs(dy) < _VDFD_SORT_TOL:          # wire ⟂ Y (runs along Z): Y ascending
+            return _sign(c1[1], c2[1])
+        if abs(c2[2] - c1[2]) < _VDFD_SORT_TOL:  # angled, same center Z
+            dyn = -dy if dz < 0 else dy       # normalize upstream→downstream
+            if dyn < 0:
+                return _sign(c1[1], c2[1])    # Y ascending
+            if dyn > 0:
+                return -_sign(c1[1], c2[1])   # Y descending
+            return 0
+        return _sign(c1[2], c2[2])            # otherwise Z ascending
+
+    return sorted(wires, key=functools.cmp_to_key(_cmp))
+
+
+# GDML VD plane logical-volume names end in the view letter; larsoft orders
+# planes U(0) → V(1) → Z(2) by drift (U is the first induction encountered).
+_VDFD_PLANE_IDENT = {"U": 0, "V": 1, "Z": 2}
+
+
+def _vdfd_plane_ident(plane) -> int:
+    """Return the larsoft plane index (0=U, 1=V, 2=Z) for a VD plane."""
+    return _VDFD_PLANE_IDENT.get(plane.name[-1:], 2)
+
+
+def _convert_vdfd(faces: list):
+    """Assemble a DUNE Far-Detector Vertical-Drift store (``WireReadoutCRUGeom``).
+
+    FD-VD (``dunevd10kt``) reads out each CRU (Charge Readout Unit) independently:
+    the authoritative larsoft wire readout is :cpp:`geo::WireReadoutCRUGeom`
+    (selected by ``DUNEWireReadout`` for detector names containing
+    ``dunevd10kt``), which numbers channels **hierarchically with no induction
+    sharing**.  This reproduces that convention exactly:
+
+    * Each CRU becomes its own **single-face** anode; planes are ``U, V, Z`` =
+      ident ``0, 1, 2``; every wire is ``segment = 0`` and gets its own channel.
+    * CRUs (TPCs) are ordered by ``GeoObjectSorterCRU``: center **Z ascending**,
+      then center **Y ascending**.
+    * Within a plane, wires are ordered by :func:`_vdfd_wire_order`
+      (``WireReadoutSorterCRU``) and that index is the wire ident.
+    * Channels are a single running counter over CRU → plane(0,1,2) → wire, so
+      ``channel = (wires preceding this one in that traversal)``.  The count is
+      dense over the CRUs present in the GDML (a workspace subset is numbered
+      ``0 .. N-1`` with no gaps).
+
+    Wire endpoints come straight from the GDML wire tubes (what larsoft's
+    standard builder uses), so no wire positions are recomputed.
+
+    Args:
+        faces: List of :class:`FaceGeom`, one per CRU, from
+               :func:`build_detector_faces`.
+
+    Returns:
+        A :class:`~wirecell.util.wires.schema.Store` with one single-face anode
+        per CRU.
+    """
+    from . import schema as wschema
+
+    # CRU (TPC) order: center Z ascending, then center Y ascending.  Round to the
+    # nearest mm to suppress floating-point noise (columns/rows are >1 m apart).
+    faces_ordered = sorted(
+        faces,
+        key=lambda f: (round(_face_mean_pos(f)[2]), round(_face_mean_pos(f)[1])),
+    )
+
+    pts: list = []
+    _pt_key: dict = {}
+
+    def _point(xyz) -> int:
+        key = (round(float(xyz[0]), 3), round(float(xyz[1]), 3), round(float(xyz[2]), 3))
+        if key not in _pt_key:
+            _pt_key[key] = len(pts)
+            pts.append(wschema.Point(x=key[0], y=key[1], z=key[2]))
+        return _pt_key[key]
+
+    s_wires: list = []
+    s_planes: list = []
+    s_faces: list = []
+    s_anodes: list = []
+    channel = 0  # single running counter → hierarchical channel numbering
+
+    for anode_ident, face in enumerate(faces_ordered):
+        planes_ordered = sorted(face.planes, key=_vdfd_plane_ident)
+        plane_indices: list = []
+        for plane in planes_ordered:
+            plane_ident = _vdfd_plane_ident(plane)
+            wire_indices: list = []
+            for wire_ident, gw in enumerate(_vdfd_wire_order(plane)):
+                s_idx = len(s_wires)
+                s_wires.append(wschema.Wire(
+                    ident=wire_ident,
+                    channel=channel,
+                    segment=0,
+                    tail=_point(gw.tail),
+                    head=_point(gw.head),
+                ))
+                wire_indices.append(s_idx)
+                channel += 1
+            p_idx = len(s_planes)
+            s_planes.append(wschema.Plane(ident=plane_ident, wires=wire_indices))
+            plane_indices.append(p_idx)
+        f_idx = len(s_faces)
+        s_faces.append(wschema.Face(ident=0, planes=plane_indices))
+        s_anodes.append(wschema.Anode(ident=anode_ident, faces=[f_idx]))
+
+    detector = wschema.Detector(ident=0, anodes=list(range(len(s_anodes))))
+    return wschema.Store(
+        detectors=[detector],
+        anodes=s_anodes,
+        faces=s_faces,
+        planes=s_planes,
+        wires=s_wires,
+        points=pts,
+    )
 
 
 def match_role(name: str, patterns: dict) -> Optional[str]:
