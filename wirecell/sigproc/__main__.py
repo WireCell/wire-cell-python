@@ -435,6 +435,112 @@ def plot_response(ctx, trange, title, log10, regions, responsefile, outfile):
     plots.plot_conductors(fr, outfile, trange, title, log10, regions)
 
 
+@cli.command("plot-response-2d")
+@click.option("-t", "--title", default=None, type=str,
+              help="Per-plane title. May use {plane}, {planeid}, {gain} (mV/fC) "
+              "and {shaping} (us). def: '{plane} plane field response [* electronics]'")
+@click.option("--suptitle", default=None, type=str,
+              help="Overall figure title. May use {gain} and {shaping}.")
+@click.option("-p", "--planes", default="0,1,2", show_default=True,
+              help="Comma-separated planeids to plot, one panel each.")
+@click.option("--plane-names", default="UVW", show_default=True,
+              help="One letter per planeid used for {plane} in titles, e.g. UVX.")
+@click.option("--elec/--no-elec", default=True, show_default=True,
+              help="Convolve the field response with the electronics response.")
+@click.option("-g", "--gain", default="14*mV/fC", show_default=True,
+              help="Electronics peak gain, with units.")
+@click.option("-s", "--shaping", default="2*us", show_default=True,
+              help="Electronics shaping time, with units.")
+@click.option("--elec-type", default="cold", show_default=True,
+              type=click.Choice(["cold", "warm"]),
+              help="Electronics response model.")
+@click.option("--scale", default="signedlog", show_default=True,
+              type=click.Choice(["signedlog", "symlog", "linear"]),
+              help="Color scale. signedlog: sign(x)*log10(|x|/eps), as in the WCT SP paper; "
+              "symlog: matplotlib SymLogNorm with values on the colorbar; linear.")
+@click.option("--decades", default=4.0, show_default=True, type=float,
+              help="For log scales, decades shown below vmax (eps = vmax*10^-decades).")
+@click.option("--vmax", default=None, type=float,
+              help="Max |value| in --zunit. def: max over all plotted planes.")
+@click.option("--zunit", default=None, type=str,
+              help="Unit for plotted values as a wirecell.units expression, "
+              "e.g. 'mV', 'volt', '1e-3*mV', 'picoampere'. "
+              "def: mV with electronics, picoampere without.")
+@click.option("-c", "--cmap", default="RdBu", show_default=True,
+              help="Matplotlib colormap name, e.g. RdBu, seismic, bwr_r, jet.")
+@click.option("--trange", default=None, type=str,
+              help="Time range as comma pair with units, e.g. '40*us,70*us'. def: full.")
+@click.option("--prange", default=None, type=str,
+              help="Pitch range as comma pair of numbers in --pitch-unit. def: full.")
+@click.option("--pitch-unit", default="mm", show_default=True,
+              type=click.Choice(["mm", "pitch"]),
+              help="Express transverse position in mm or in units of wire pitch.")
+@click.option("--reflect/--no-reflect", default=True, show_default=True,
+              help="Fill in the other side of each wire by symmetry.")
+@click.option("--negate/--no-negate", default=False, show_default=True,
+              help="Flip sign. FR files give the current from one electron, so "
+              "collection is negative; --negate shows it positive as in the WCT SP paper.")
+@click.option("--figsize", default=None, type=str,
+              help="Figure size in inches as 'width,height'.")
+@click.option("--dpi", default=150, show_default=True, type=int,
+              help="Output resolution for raster formats.")
+@click.argument("responsefile")
+@click.argument("outfile")
+def plot_response_2d(title, suptitle, planes, plane_names, elec, gain, shaping,
+                     elec_type, scale, decades, vmax, zunit, cmap, trange, prange,
+                     pitch_unit, reflect, negate, figsize, dpi, responsefile, outfile):
+    '''
+    Plot per-plane 2D maps of response vs time and transverse position.
+
+    By default the field response is convolved with the electronics
+    response and drawn on a signed log10 color scale, like Fig. 22 of
+    the WCT signal processing paper (arXiv:1802.08709).
+
+    Example:
+
+        wcpy sigproc plot-response-2d -g '7.8*mV/fC' --trange '40*us,70*us'
+        --title '{plane} plane, {gain:.1f} mV/fC' fr.json.bz2 out.png
+    '''
+    import wirecell.sigproc.response.persist as per
+    import wirecell.sigproc.response.plots as plots
+
+    def pair(text, conv):
+        vals = [conv(v) for v in text.split(",")]
+        if len(vals) != 2:
+            raise click.BadParameter(f'expected a comma pair, got "{text}"')
+        return vals
+
+    sup_fmt = dict(gain=1.0, shaping=1.0)
+    title_fmt = dict(plane="U", planeid=0, **sup_fmt)
+    for opt, text, fmt in (("--title", title, title_fmt),
+                           ("--suptitle", suptitle, sup_fmt)):
+        if not text:
+            continue
+        try:
+            text.format(**fmt)
+        except (KeyError, IndexError, ValueError) as err:
+            raise click.BadParameter(
+                f'bad format "{text}": {err!r}. Allowed fields: {list(fmt)}',
+                param_hint=opt)
+
+    planeids = [int(p) for p in planes.split(",")]
+    zunit_val = unitify(zunit) if zunit else None
+
+    fr = per.load(responsefile)
+    fig = plots.plot_planes_2d(
+        fr, planeids=planeids, plane_names=plane_names,
+        elec=elec, gain=unitify(gain), shaping=unitify(shaping),
+        elec_type=elec_type, reflect=reflect, negate=negate,
+        scale=scale, decades=decades,
+        vmax=vmax, cmap=cmap, zunit=zunit_val, zunit_name=zunit,
+        trange=pair(trange, unitify) if trange else None,
+        prange=pair(prange, float) if prange else None,
+        pitch_unit=pitch_unit, title=title, suptitle=suptitle,
+        figsize=pair(figsize, float) if figsize else None)
+    fig.savefig(outfile, dpi=dpi)
+    log.info(f'saved {outfile}')
+
+
 
 @cli.command("plot-spectra")
 @click.argument("responsefile")

@@ -356,3 +356,221 @@ def plot_specs(fr, filename=None):
         fig.savefig(filename)
 
 
+def find_plane(fr, planeid):
+    '''
+    Return the PlaneResponse in fr with the given planeid.
+    '''
+    for pr in fr.planes:
+        if pr.planeid == planeid:
+            return pr
+    have = [pr.planeid for pr in fr.planes]
+    raise KeyError(f'no plane with planeid {planeid}, have {have}')
+
+
+def plane_map(fr, planeid, reflect=True):
+    '''
+    Return (pitches, currents) for one plane as a dense 2D map.
+
+    - pitches :: 1D array of sorted pitch positions [length], one per row.
+    - currents :: 2D array of shape (npitches, ntimes) [current].
+
+    Field response files typically hold paths on only one side of
+    each wire.  With reflect=True, each path at pitch position p is
+    also placed at -p unless a path already exists there.  Paths in
+    the file always take precedence over reflected ones.
+
+    Unlike get_plane(), this makes no assumption about the number or
+    spacing of impact positions.
+    '''
+    pr = find_plane(fr, planeid)
+
+    def key(pp):
+        return round(pp, 6)
+
+    rows = {key(path.pitchpos): numpy.asarray(path.current, dtype=float)
+            for path in pr.paths}
+    if reflect:
+        for path in pr.paths:
+            k = key(-path.pitchpos)
+            if k not in rows:
+                rows[k] = numpy.asarray(path.current, dtype=float)
+
+    pitches = numpy.array(sorted(rows))
+    currents = numpy.vstack([rows[p] for p in pitches])
+    return pitches, currents
+
+
+def electronics_kernel(period, gain=14*units.mV/units.fC,
+                       shaping=2.0*units.us, elec_type="cold"):
+    '''
+    Return the electronics response sampled at the given period
+    [voltage/charge], covering its full (10 us) support.
+    '''
+    from wirecell.sigproc.response import electronics
+    nsamp = int(numpy.ceil(10*units.us / period)) + 1
+    times = numpy.arange(nsamp) * period
+    return electronics(times, gain, shaping, elec_type)
+
+
+def convolve_electronics(currents, period, gain=14*units.mV/units.fC,
+                         shaping=2.0*units.us, elec_type="cold"):
+    '''
+    Convolve each row of the 2D currents array [current] with the
+    electronics response and return the result in [voltage].
+
+    The output is linear (not circular) convolution and so has
+    ntimes + nkernel - 1 columns, sampled at the same period.
+    '''
+    kern = electronics_kernel(period, gain, shaping, elec_type)
+    nt = currents.shape[-1]
+    n = nt + kern.size - 1
+    spec = numpy.fft.rfft(currents, n, axis=-1) * numpy.fft.rfft(kern, n)
+    return numpy.fft.irfft(spec, n, axis=-1) * period
+
+
+def bin_edges(centers):
+    '''
+    Return bin edges for (possibly non-uniform) sorted bin centers.
+    '''
+    centers = numpy.asarray(centers, dtype=float)
+    if centers.size == 1:
+        return numpy.array([centers[0]-0.5, centers[0]+0.5])
+    mids = 0.5*(centers[1:] + centers[:-1])
+    first = centers[0] - (mids[0] - centers[0])
+    last = centers[-1] + (centers[-1] - mids[-1])
+    return numpy.concatenate([[first], mids, [last]])
+
+
+def signed_log(arr, eps):
+    '''
+    Return sign(arr)*log10(|arr|/eps) where |arr| > eps, else 0.
+
+    This is the "modified, sign-dependent log10" scale of the WCT
+    signal processing paper (arXiv:1802.08709).
+    '''
+    arr = numpy.asarray(arr, dtype=float)
+    out = numpy.zeros_like(arr)
+    big = numpy.abs(arr) > eps
+    out[big] = numpy.sign(arr[big]) * numpy.log10(numpy.abs(arr[big])/eps)
+    return out
+
+
+def plot_planes_2d(fr, planeids=(0, 1, 2), plane_names="UVW",
+                   elec=True, gain=14*units.mV/units.fC,
+                   shaping=2.0*units.us, elec_type="cold",
+                   reflect=True, negate=False, scale="signedlog", decades=4.0,
+                   vmax=None, cmap="RdBu", zunit=None, zunit_name=None,
+                   trange=None, prange=None, pitch_unit="mm",
+                   title=None, suptitle=None, figsize=None):
+    '''
+    Plot one 2D (time vs pitch position) response map per plane.
+
+    - fr :: a FieldResponse (from wirecell.sigproc.response.persist.load).
+    - planeids :: sequence of planeid values to plot, one panel each.
+    - plane_names :: letters for each planeid (indexed by planeid).
+    - elec :: if true, convolve with electronics response of given
+      gain [voltage/charge], shaping [time] and elec_type.
+    - negate :: if true, flip the sign of the plotted values.  Field
+      response files give the current from a single electron (negative
+      charge), so a collection plane is negative.  Negate to show it
+      positive as in the WCT SP paper figures.
+    - scale :: "signedlog", "symlog" or "linear".
+    - decades :: for log scales, the number of decades shown below vmax.
+    - vmax :: max abs value in zunit, default is max over all panels.
+    - zunit :: unit to express values in, default mV (elec) or pA.
+    - trange :: (tmin, tmax) in [time], default full range.
+    - prange :: (pmin, pmax) in pitch_unit, default full range.
+    - pitch_unit :: "mm" or "pitch" (fraction of wire pitch).
+    - title :: per-panel title, may use {plane}, {planeid}, {gain}
+      (mV/fC) and {shaping} (us).
+
+    Returns the matplotlib figure.
+    '''
+    import matplotlib.colors as mcolors
+
+    if scale not in ("signedlog", "symlog", "linear"):
+        raise ValueError(f'unknown scale "{scale}"')
+    if pitch_unit not in ("mm", "pitch"):
+        raise ValueError(f'unknown pitch unit "{pitch_unit}"')
+
+    if zunit is None:
+        zunit, zunit_name = (units.mV, "mV") if elec else (units.picoampere, "pA")
+    zunit_name = zunit_name or ""
+
+    if title is None:
+        title = "{plane} plane field response"
+        if elec:
+            title += " * electronics"
+
+    period = fr.period
+    maps = list()
+    for planeid in planeids:
+        pitches, values = plane_map(fr, planeid, reflect)
+        if elec:
+            values = convolve_electronics(values, period, gain,
+                                          shaping, elec_type)
+        if negate:
+            values = -values
+        times = fr.tstart + numpy.arange(values.shape[1]) * period
+        if pitch_unit == "pitch":
+            pitches = pitches / find_plane(fr, planeid).pitch
+        else:
+            pitches = pitches / units.mm
+        maps.append((planeid, times, pitches, values / zunit))
+
+    if vmax is None:
+        vmax = max(numpy.max(numpy.abs(m[3])) for m in maps)
+    eps = vmax * 10**(-decades)
+
+    if scale == "signedlog":
+        norm = mcolors.Normalize(vmin=-decades, vmax=decades)
+        cblabel = f'sign(x) log10(|x|/{eps:.3g} {zunit_name})'
+    elif scale == "symlog":
+        norm = mcolors.SymLogNorm(linthresh=eps, vmin=-vmax, vmax=vmax, base=10)
+        cblabel = zunit_name
+    else:
+        norm = mcolors.Normalize(vmin=-vmax, vmax=vmax)
+        cblabel = zunit_name
+
+    nplanes = len(maps)
+    if figsize is None:
+        figsize = (8.0, 3.2*nplanes)
+    fig, axes = plt.subplots(nplanes, 1, sharex=True, squeeze=False,
+                             figsize=figsize, layout="constrained")
+    axes = axes[:, 0]
+
+    fmt = dict(gain=gain/(units.mV/units.fC), shaping=shaping/units.us)
+
+    for ax, (planeid, times, pitches, values) in zip(axes, maps):
+        z = signed_log(values, eps) if scale == "signedlog" else values
+        im = ax.pcolormesh(bin_edges(times/units.us), bin_edges(pitches), z,
+                           norm=norm, cmap=cmap, shading="flat",
+                           rasterized=True)
+        cb = fig.colorbar(im, ax=ax, pad=0.02)
+        cb.set_label(cblabel)
+        if scale == "symlog":
+            # Default symlog ticks crowd around zero; use whole decades
+            # above eps, symmetric about 0.
+            exps = numpy.arange(numpy.floor(numpy.log10(eps)) + 1,
+                                numpy.floor(numpy.log10(vmax)) + 1)
+            pos = 10.0**exps
+            cb.set_ticks(numpy.concatenate([-pos[::-1], [0.0], pos]))
+            cb.minorticks_off()
+
+        name = plane_names[planeid] if planeid < len(plane_names) else str(planeid)
+        ax.set_title(title.format(plane=name, planeid=planeid, **fmt))
+        if pitch_unit == "pitch":
+            ax.set_ylabel('Transverse position [wire pitch]')
+        else:
+            ax.set_ylabel('Transverse position [mm]')
+        if trange is not None:
+            ax.set_xlim(trange[0]/units.us, trange[1]/units.us)
+        if prange is not None:
+            ax.set_ylim(*prange)
+    axes[-1].set_xlabel('Time [us]')
+
+    if suptitle:
+        fig.suptitle(suptitle.format(**fmt))
+    return fig
+
+
