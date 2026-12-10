@@ -93,3 +93,13 @@ def test_plot_planes_2d_runs(scale, elec):
     ax = fig.axes[0]
     assert ax.get_title() == "U 0 14.0 2"
     assert ax.get_xlim() == (0, 10)
+
+
+def test_plot_planes_2d_zlabel():
+    fr = make_fr()
+    # default signedlog label reports eps = vmax*10^-decades in zunit
+    fig = plots.plot_planes_2d(fr, planeids=[0], elec=False, vmax=2.0, decades=3)
+    assert fig.axes[1].get_ylabel() == "sign(x) log10(|x|/0.002 pA)"
+    fig = plots.plot_planes_2d(fr, planeids=[0], elec=False, vmax=2.0, decades=3,
+                               zlabel="Current ({zunit}), eps={eps:g}, max={vmax:g}")
+    assert fig.axes[1].get_ylabel() == "Current (pA), eps=0.002, max=2"

@@ -461,7 +461,7 @@ def plot_planes_2d(fr, planeids=(0, 1, 2), plane_names="UVW",
                    reflect=True, negate=False, scale="signedlog", decades=4.0,
                    vmax=None, cmap="RdBu", zunit=None, zunit_name=None,
                    trange=None, prange=None, pitch_unit="mm",
-                   title=None, suptitle=None, figsize=None):
+                   title=None, suptitle=None, zlabel=None, figsize=None):
     '''
     Plot one 2D (time vs pitch position) response map per plane.
 
@@ -483,6 +483,8 @@ def plot_planes_2d(fr, planeids=(0, 1, 2), plane_names="UVW",
     - pitch_unit :: "mm" or "pitch" (fraction of wire pitch).
     - title :: per-panel title, may use {plane}, {planeid}, {gain}
       (mV/fC) and {shaping} (us).
+    - zlabel :: colorbar label, default depends on scale.  May use
+      {eps}, {vmax} (both in zunit), {decades} and {zunit}.
 
     Returns the matplotlib figure.
     '''
@@ -524,13 +526,17 @@ def plot_planes_2d(fr, planeids=(0, 1, 2), plane_names="UVW",
 
     if scale == "signedlog":
         norm = mcolors.Normalize(vmin=-decades, vmax=decades)
-        cblabel = f'sign(x) log10(|x|/{eps:.3g} {zunit_name})'
+        cblabel = 'sign(x) log10(|x|/{eps:.3g} {zunit})'
     elif scale == "symlog":
         norm = mcolors.SymLogNorm(linthresh=eps, vmin=-vmax, vmax=vmax, base=10)
-        cblabel = zunit_name
+        cblabel = '{zunit}'
     else:
         norm = mcolors.Normalize(vmin=-vmax, vmax=vmax)
-        cblabel = zunit_name
+        cblabel = '{zunit}'
+    if zlabel is not None:
+        cblabel = zlabel
+    cblabel = cblabel.format(eps=eps, vmax=vmax, decades=decades,
+                             zunit=zunit_name)
 
     nplanes = len(maps)
     if figsize is None:

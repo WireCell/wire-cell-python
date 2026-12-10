@@ -441,6 +441,9 @@ def plot_response(ctx, trange, title, log10, regions, responsefile, outfile):
               "and {shaping} (us). def: '{plane} plane field response [* electronics]'")
 @click.option("--suptitle", default=None, type=str,
               help="Overall figure title. May use {gain} and {shaping}.")
+@click.option("-z", "--zlabel", default=None, type=str,
+              help="Colorbar label. May use {eps} and {vmax} (in --zunit), {decades} "
+              "and {zunit}, e.g. 'log10(ADC) / {eps:.2g} {zunit}'. def: depends on --scale.")
 @click.option("-p", "--planes", default="0,1,2", show_default=True,
               help="Comma-separated planeids to plot, one panel each.")
 @click.option("--plane-names", default="UVW", show_default=True,
@@ -486,7 +489,7 @@ def plot_response(ctx, trange, title, log10, regions, responsefile, outfile):
               help="Output resolution for raster formats.")
 @click.argument("responsefile")
 @click.argument("outfile")
-def plot_response_2d(title, suptitle, planes, plane_names, elec, gain, shaping,
+def plot_response_2d(title, suptitle, zlabel, planes, plane_names, elec, gain, shaping,
                      elec_type, scale, decades, vmax, zunit, cmap, trange, prange,
                      pitch_unit, reflect, negate, figsize, dpi, responsefile, outfile):
     '''
@@ -512,8 +515,10 @@ def plot_response_2d(title, suptitle, planes, plane_names, elec, gain, shaping,
 
     sup_fmt = dict(gain=1.0, shaping=1.0)
     title_fmt = dict(plane="U", planeid=0, **sup_fmt)
+    z_fmt = dict(eps=1.0, vmax=1.0, decades=4.0, zunit="mV")
     for opt, text, fmt in (("--title", title, title_fmt),
-                           ("--suptitle", suptitle, sup_fmt)):
+                           ("--suptitle", suptitle, sup_fmt),
+                           ("--zlabel", zlabel, z_fmt)):
         if not text:
             continue
         try:
@@ -535,7 +540,7 @@ def plot_response_2d(title, suptitle, planes, plane_names, elec, gain, shaping,
         vmax=vmax, cmap=cmap, zunit=zunit_val, zunit_name=zunit,
         trange=pair(trange, unitify) if trange else None,
         prange=pair(prange, float) if prange else None,
-        pitch_unit=pitch_unit, title=title, suptitle=suptitle,
+        pitch_unit=pitch_unit, title=title, suptitle=suptitle, zlabel=zlabel,
         figsize=pair(figsize, float) if figsize else None)
     fig.savefig(outfile, dpi=dpi)
     log.info(f'saved {outfile}')
